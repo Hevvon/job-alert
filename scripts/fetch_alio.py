@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """알리오 채용공고(최근 30일)를 받아 data/jobs.json 으로 저장한다. 표준 라이브러리만 사용."""
-import csv, io, json, os, sys, urllib.request
+import csv, io, json, os, sys, time, urllib.request
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -8,7 +8,7 @@ URL = "https://www.alio.go.kr/information/downExcelRecruitList.json"
 OUT = "data/jobs.json"
 
 
-def download(days=30):
+def download(days=30, attempts=4, timeout=90):
     now = datetime.now(KST)
     body = {
         "detailcodeValueArr": [], "locationValueArr": [], "worktypeValueArr": [],
@@ -18,21 +18,32 @@ def download(days=30):
         "e_date": now.strftime("%Y.%m.%d"),
         "ing": "", "order": "IDATE", "pageNo": 1,
     }
-    req = urllib.request.Request(
-        URL, data=json.dumps(body).encode("utf-8"), method="POST",
-        headers={
-            "Content-Type": "application/json;charset=UTF-8",
-            "User-Agent": "Mozilla/5.0 (personal job alert, once a day)",
-            "Referer": "https://www.alio.go.kr/information/informationRecruitList.do",
-        })
-    with urllib.request.urlopen(req, timeout=60) as r:
-        raw = r.read()
-    for enc in ("utf-8-sig", "cp949"):
+    payload = json.dumps(body).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json;charset=UTF-8",
+        "User-Agent": "Mozilla/5.0 (personal job alert, once a day)",
+        "Referer": "https://www.alio.go.kr/information/informationRecruitList.do",
+    }
+
+    last_err = None
+    for attempt in range(1, attempts + 1):
         try:
-            return raw.decode(enc)
-        except UnicodeDecodeError:
-            pass
-    sys.exit("알 수 없는 인코딩")
+            req = urllib.request.Request(URL, data=payload, method="POST", headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+            for enc in ("utf-8-sig", "cp949"):
+                try:
+                    return raw.decode(enc)
+                except UnicodeDecodeError:
+                    pass
+            raise ValueError("알 수 없는 인코딩")
+        except Exception as e:
+            last_err = e
+            print(f"[시도 {attempt}/{attempts}] 받기 실패: {e}", file=sys.stderr)
+            if attempt < attempts:
+                time.sleep(15 * attempt)
+
+    raise RuntimeError(f"{attempts}회 모두 실패: {last_err}")
 
 
 def split(v):
