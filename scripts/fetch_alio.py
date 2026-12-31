@@ -6,9 +6,10 @@ from datetime import datetime, timedelta, timezone
 KST = timezone(timedelta(hours=9))
 URL = "https://www.alio.go.kr/information/downExcelRecruitList.json"
 OUT = "data/jobs.json"
+STALE_ALERT_HOURS = 48
 
 
-def download(days=30, attempts=4, timeout=90):
+def download(days=30, attempts=2, timeout=30):
     now = datetime.now(KST)
     body = {
         "detailcodeValueArr": [], "locationValueArr": [], "worktypeValueArr": [],
@@ -21,7 +22,14 @@ def download(days=30, attempts=4, timeout=90):
     payload = json.dumps(body).encode("utf-8")
     headers = {
         "Content-Type": "application/json;charset=UTF-8",
-        "User-Agent": "Mozilla/5.0 (personal job alert, once a day)",
+        "Accept": "text/csv,application/json,*/*",
+        "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Origin": "https://www.alio.go.kr",
         "Referer": "https://www.alio.go.kr/information/informationRecruitList.do",
     }
 
@@ -31,7 +39,7 @@ def download(days=30, attempts=4, timeout=90):
             req = urllib.request.Request(URL, data=payload, method="POST", headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
-            for enc in ("utf-8-sig", "cp949"):
+            for enc in ("utf-8-sig", "cp949", "euc-kr"):
                 try:
                     return raw.decode(enc)
                 except UnicodeDecodeError:
@@ -41,7 +49,7 @@ def download(days=30, attempts=4, timeout=90):
             last_err = e
             print(f"[시도 {attempt}/{attempts}] 받기 실패: {e}", file=sys.stderr)
             if attempt < attempts:
-                time.sleep(15 * attempt)
+                time.sleep(5)
 
     raise RuntimeError(f"{attempts}회 모두 실패: {last_err}")
 
@@ -53,7 +61,7 @@ def split(v):
 def to_jobs(text):
     rows = list(csv.DictReader(io.StringIO(text)))
     if not rows or "제목" not in rows[0]:
-        sys.exit("형식이 예상과 다름: " + text[:200].replace("\n", " "))
+        raise ValueError("형식이 예상과 다름: " + text[:200].replace("\n", " "))
     return [{
         "title": r.get("제목", "").strip(),
         "org": r.get("기관명", "").strip(),
@@ -68,13 +76,32 @@ def to_jobs(text):
     } for r in rows]
 
 
+def existing_age_hours():
+    if not os.path.exists(OUT):
+        return None
+    try:
+        with open(OUT, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        updated = datetime.fromisoformat(data["updatedAt"])
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=KST)
+        return (datetime.now(KST) - updated).total_seconds() / 3600
+    except Exception:
+        return None
+
+
 def main():
     try:
         jobs = to_jobs(download())
+        if len(jobs) < 10:
+            raise ValueError(f"{len(jobs)}건뿐이라 저장 안 함")
     except Exception as e:
-        sys.exit(f"받기 실패, 기존 파일 유지: {e}")
-    if len(jobs) < 10:
-        sys.exit(f"{len(jobs)}건뿐이라 저장 안 함 (기존 파일 유지)")
+        age = existing_age_hours()
+        if age is not None and age < STALE_ALERT_HOURS:
+            print(f"경고: 받기 실패했으나 기존 파일 유지 ({age:.1f}시간 전 갱신): {e}", file=sys.stderr)
+            return
+        sys.exit(f"받기 실패, 기존 파일 오래됨({age}): {e}")
+
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
     with open(OUT, "w", encoding="utf-8") as f:
         json.dump({"updatedAt": datetime.now(KST).isoformat(timespec="minutes"),
